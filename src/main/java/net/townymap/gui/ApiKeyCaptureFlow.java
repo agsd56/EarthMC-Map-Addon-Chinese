@@ -73,7 +73,7 @@ public final class ApiKeyCaptureFlow {
                         + "EarthMC 是直接打印密钥还是把它放在可点击复制的按钮后面，密钥一出现就会被保存。" + tail
                         + "不读取、不保存、不发送其它内容，窗口会"
                         + "自动关闭。"),
-                Component.literal("Read chat for " + (ApiKeyCapture.WINDOW_MS / 1000) + "s"),
+                Component.literal("读取聊天 " + (ApiKeyCapture.WINDOW_MS / 1000) + " 秒"),
                 Component.literal("取消")));
     }
 }

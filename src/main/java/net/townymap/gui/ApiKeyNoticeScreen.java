@@ -87,7 +87,7 @@ public final class ApiKeyNoticeScreen extends Screen {
         // copy first, create second. Which one a player needs depends on whether they already have
         // a key, which nothing here can know -- but copy is harmless when they do not, and create
         // is the one that would act on an account that is already set up.
-        rows.add(Row.step("1", "Press \"" + BTN_CHAT + "\" - it runs ", "/api key copy"));
+        rows.add(Row.step("1", "按“" + BTN_CHAT + "”——它会执行 ", "/api key copy"));
         rows.add(Row.step("2", "还没有密钥？它会提供 ", "/api key create"));
         rows.add(Row.step("3", "或者粘贴到 ", "设置 > 高级 > EarthMC API 密钥"));
 

@@ -581,9 +581,13 @@ public class TownyMapMod implements ClientModInitializer {
         }
 
         long ok = apiClient.lastClaimsSuccessMs();
+        // The reason, where there is one. Without it this line sends everyone to the same place --
+        // restart, reinstall, ask in Discord -- for problems with nothing in common.
+        String why = apiClient.claimsFailure();
+        String reason = why == null || why.isBlank() ? "" : " (" + why + ")";
         if (ok == 0) {
             return apiClient.isClaimsFetchFailing()
-                    ? new MapDataStatus("领地数据不可用", STATUS_BAD)
+                    ? new MapDataStatus("领地数据不可用" + reason, STATUS_BAD)
                     : new MapDataStatus("正在加载领地...", STATUS_OK);
         }
         long ageSec = Math.max(0, (System.currentTimeMillis() - ok) / 1000L);
@@ -592,7 +596,8 @@ public class TownyMapMod implements ClientModInitializer {
                 : (ageSec / 3600) + "小时前";
 
         if (apiClient.isClaimsFetchFailing()) {
-            return new MapDataStatus("领地 " + age + "（刷新失败）", STATUS_BAD);
+            return new MapDataStatus("领地 " + age
+                    + (reason.isEmpty() ? "（刷新失败）" : reason), STATUS_BAD);
         }
         int refused = renderer != null ? renderer.tileRefusalStatus() : 0;
         if (refused != 0) {
@@ -779,7 +784,8 @@ public class TownyMapMod implements ClientModInitializer {
 
     // ── Meganation / Alliance map layers ─────────────────────────────────────
     // Modes 4 (Meganations) and 5 (Alliances) recolour each town by the alliance its nation belongs to,
-    // using data from emcstats.bot.nu. Unlike the single-colour highlight modes (1–3), every alliance has
+    // using data from breakthebot.sparked.network -- the only registry that gives each bloc a colour,
+    // which is the whole point here. Unlike the single-colour highlight modes (1–3), every alliance has
     // its own colour, so the recolour is applied to the town SOURCE and flows through the whole tile bake.
     private static final net.townymap.api.AllianceClient allianceClient = new net.townymap.api.AllianceClient();
     private static volatile boolean allianceLoading = false;
@@ -1260,7 +1266,7 @@ public class TownyMapMod implements ClientModInitializer {
                                                  double scale, int screenW, int screenH) {
         if (!isActiveOnCurrentServer()) return;
         if (renderer != null) {
-            boolean moving = updateWorldMapMovement(cameraX, cameraZ, scale);
+            boolean moving = updateWorldMapMovement(cameraX, cameraZ, scale, screenW);
             renderer.renderSquaremapBackground(ctx, cameraX, cameraZ, scale, screenW, screenH, moving);
         }
     }
@@ -1287,6 +1293,14 @@ public class TownyMapMod implements ClientModInitializer {
             lastSearchMapInstance = mapInstance;
             armedMapDismiss = false;
             TownSearchOverlay.reset();
+            // And a fresh motion baseline. The tracker below is static, so without this the first frame
+            // of every open compares the camera against wherever it was left in a PREVIOUS session and
+            // calls the difference a pan -- which throttles the imagery layer to 2 tile requests a frame
+            // for 175 ms at exactly the moment the map has a whole screen to fill. There was no pan: the
+            // map was shut.
+            lastWorldMapCameraX = Double.NaN;
+            lastWorldMapCameraZ = Double.NaN;
+            worldMapMovingUntilMs = 0L;
             // Deliberately does NOT request a dimension sync. Switching makes Xaero rebuild the map,
             // which hands us a fresh GuiMap instance, which looked like the user reopening the map --
             // so we asked for another switch, and it never settled. tickWorldMapOpenState covers the
@@ -1443,7 +1457,17 @@ public class TownyMapMod implements ClientModInitializer {
         return isActiveOnCurrentServer() && config != null;
     }
 
-    private static boolean updateWorldMapMovement(double cameraX, double cameraZ, double scale) {
+    /**
+     * Whether the map is being dragged or zoomed right now, which the imagery layer renders cheaply.
+     *
+     * <p>A jump of more than one screen width in a single frame is a teleport, not a drag -- a search
+     * result being centred, a world switch, the map opening somewhere else -- and it must not arm the
+     * cheap path. It used to: the destination then had its tile budget cut from 28 requests a frame to
+     * 2 for the next 175 ms, which is exactly the moment a screenful of new imagery is needed, so the
+     * place you jumped to filled in more slowly than the one you dragged to.
+     */
+    private static boolean updateWorldMapMovement(double cameraX, double cameraZ, double scale,
+                                                  int screenW) {
         long now = System.currentTimeMillis();
         if (Double.isNaN(lastWorldMapCameraX)) {
             lastWorldMapCameraX = cameraX;
@@ -1454,6 +1478,14 @@ public class TownyMapMod implements ClientModInitializer {
 
         double movedBlocks = Math.hypot(cameraX - lastWorldMapCameraX, cameraZ - lastWorldMapCameraZ);
         double scaleDelta = Math.abs(scale - lastWorldMapScale) / Math.max(0.000001, Math.abs(lastWorldMapScale));
+        double screenBlocks = scale > 0.0 ? screenW / scale : 0.0;
+        if (screenBlocks > 0.0 && movedBlocks > screenBlocks) {
+            lastWorldMapCameraX = cameraX;
+            lastWorldMapCameraZ = cameraZ;
+            lastWorldMapScale = scale;
+            worldMapMovingUntilMs = 0L;
+            return false;
+        }
         if (movedBlocks > 0.75 || scaleDelta > 0.003) {
             worldMapMovingUntilMs = now + 175L;
         }
@@ -2122,7 +2154,41 @@ public class TownyMapMod implements ClientModInitializer {
         // PREVIOUS world's coordinates, and recording those against the new world would both poison its
         // memory and satisfy the very lookup that is about to read it.
         if (pendingRecentreWorld != null) return;
-        lastCameraByWorld.put(activeWorldKey(), new double[]{worldX, worldZ});
+        lastCameraByWorld.put(cameraKey(activeWorldKey()), new double[]{worldX, worldZ});
+    }
+
+    /**
+     * Key for the remembered camera: the server as well as the world.
+     *
+     * <p>Only the dimension switch read this memory while it was keyed on the world alone, and that
+     * never crosses a server. "Open At: Last Location" does read it on every map open, so without the
+     * address a hop to another server would open its map at the coordinates left on EarthMC.
+     */
+    private static String cameraKey(String world) {
+        Minecraft client = Minecraft.getInstance();
+        ServerData server = client == null ? null : client.getCurrentServer();
+        String host = server == null || server.ip == null ? "singleplayer" : server.ip;
+        return host + "|" + world;
+    }
+
+    /** "Open At" setting: open the world map at the player (Xaero's own behaviour). */
+    public static final int WORLD_MAP_OPEN_PLAYER = 0;
+    /** "Open At" setting: open the world map wherever the camera was last left. */
+    public static final int WORLD_MAP_OPEN_LAST = 1;
+
+    /**
+     * Where a freshly opened world map should put its camera, in world coordinates, or null to let
+     * Xaero centre it on the player.
+     *
+     * <p>Session memory only, per world and per server. Null on the first open of a world, so the
+     * setting costs nothing until there is somewhere to go back to.
+     */
+    public static double[] worldMapOpenCamera() {
+        if (config == null || config.worldMapOpenAt != WORLD_MAP_OPEN_LAST) return null;
+        // A world switch requested the camera already; that is a deliberate aim and outranks this.
+        if (pendingRecentreWorld != null) return null;
+        double[] remembered = lastCameraByWorld.get(cameraKey(activeWorldKey()));
+        return remembered == null ? null : new double[]{remembered[0], remembered[1]};
     }
 
     /**
@@ -2151,7 +2217,7 @@ public class TownyMapMod implements ClientModInitializer {
         }
         // Where they left it last, so switching back and forth does not keep yanking the view; the
         // claim centre is only the opening position for a world not visited yet this session.
-        double[] remembered = lastCameraByWorld.get(world);
+        double[] remembered = lastCameraByWorld.get(cameraKey(world));
         if (remembered != null) {
             pendingRecentreWorld = null;
             return remembered;
@@ -2357,11 +2423,15 @@ public class TownyMapMod implements ClientModInitializer {
     private static volatile long lastXaeroSyncAttemptMs = 0;
     private static volatile boolean loggedXaeroNotReady = false;
 
+    /** Ticks the world map has been open and running, which a stalled client does not accumulate. */
+    private static int mapOpenTicks = 0;
+    /** Five seconds of a client that is actually ticking, which is many frames of a map that draws. */
+    private static final int HOOK_GRACE_TICKS = 100;
+
     private static volatile long lastWorldMapInjectMs = 0;
     private static volatile long lastWorldMapSurfaceMs = 0;
     private static volatile boolean warnedInjectsDead = false;
     private static volatile boolean warnedSurfaceDead = false;
-    private static volatile long mapOpenSinceMs = 0;
 
     /** Called from each GuiMap inject, so we can tell whether they are actually running. */
     public static void noteWorldMapInjectAlive() {
@@ -2403,14 +2473,25 @@ public class TownyMapMod implements ClientModInitializer {
         // isWorldMapOpen(), not isWorldMapScreenActive(): the latter counts Xaero's settings and
         // waypoint dialogs as the map, and only GuiMap runs our injects. Sitting in Xaero's own
         // world-map options for two seconds used to be enough to be told Xaero was incompatible.
-        if (!isWorldMapOpen()) { mapOpenSinceMs = 0; return; }
+        if (!isWorldMapOpen()) { mapOpenTicks = 0; return; }
         long now = System.currentTimeMillis();
-        if (mapOpenSinceMs == 0) mapOpenSinceMs = now;
-        // Give the screen two seconds to draw a frame before judging it.
-        if (now - mapOpenSinceMs < 2000L) return;
+        // Counted in ticks, not wall-clock seconds, and this is the whole point of the rewrite.
+        //
+        // The old version waited two seconds by the clock and then asked whether an inject had run
+        // recently. A client that stalls -- and one waiting out a 10s connect timeout stalls -- does
+        // not tick or render while the clock keeps going, so it arrives at the check with the map
+        // open, plenty of seconds elapsed, and no frame drawn since before the stall. That reads
+        // exactly like a dead hook, and it told a user their Xaero was incompatible when it was
+        // nothing of the sort. Ticks only advance when the game is actually running, so a stall
+        // postpones the judgement instead of condemning it.
+        mapOpenTicks++;
+        if (mapOpenTicks < HOOK_GRACE_TICKS) return;
 
-        boolean anyAlive = lastWorldMapInjectMs != 0 && now - lastWorldMapInjectMs < 2000L;
-        boolean surfaceAlive = lastWorldMapSurfaceMs != 0 && now - lastWorldMapSurfaceMs < 2000L;
+        // "Has it ever run", not "has it run lately". A hook that fired once is a hook that applied,
+        // and no amount of later stalling makes that untrue. Staleness was never evidence of
+        // incompatibility -- only of the game being busy.
+        boolean anyAlive = lastWorldMapInjectMs != 0;
+        boolean surfaceAlive = lastWorldMapSurfaceMs != 0;
 
         if (!anyAlive) {
             if (warnedInjectsDead) return;
@@ -4513,6 +4594,48 @@ public class TownyMapMod implements ClientModInitializer {
      * /players endpoint, and querying all 60k would be ~600 batched calls. So this enriches just the
      * players currently online (usually a few hundred, so one to four batches) and refreshes each minute.
      */
+    private static volatile java.util.Set<String> onlineNamesCache = java.util.Set.of();
+    private static volatile long onlineNamesAtMs = 0L;
+
+    /**
+     * Lower-cased names of everyone currently online, for marking a roster.
+     *
+     * <p>The server's own player list comes first, because the live map is not a list of who is
+     * online and was never meant to be one: EarthMC lets a player hide from it, and anyone who has
+     * is absent from the feed while being perfectly well connected. Marking a nation's roster from
+     * the map alone therefore left out a lot of people who were plainly there. The tab list has
+     * them, costs nothing, and updates the moment somebody joins.
+     *
+     * <p>The map feed is unioned in rather than dropped. If a server ever trims what it sends to
+     * the tab list, whoever the map is drawing is still online by definition, and two incomplete
+     * answers put together are better than either.
+     *
+     * <p>Cached for a second because the panel asks once a frame and neither source moves faster.
+     */
+    public static java.util.Set<String> onlineNames() {
+        long now = System.currentTimeMillis();
+        if (now - onlineNamesAtMs < 1000L) return onlineNamesCache;
+        java.util.Set<String> out = new java.util.HashSet<>();
+        Minecraft client = Minecraft.getInstance();
+        var handler = client == null ? null : client.getConnection();
+        if (handler != null) {
+            // One pass over the tab list. Asking it per name walks the whole thing each time, which
+            // on a list running to hundreds is what made the first version of this crawl.
+            for (var info : handler.getOnlinePlayers()) {
+                String n = info.getProfile().name();
+                if (n != null && !n.isBlank()) out.add(n.toLowerCase(Locale.ROOT));
+            }
+        }
+        if (apiClient != null) {
+            for (PlayerMarker m : apiClient.getAllPlayers()) {
+                if (m.name() != null && !m.name().isBlank()) out.add(m.name().toLowerCase(Locale.ROOT));
+            }
+        }
+        onlineNamesCache = java.util.Set.copyOf(out);
+        onlineNamesAtMs = now;
+        return onlineNamesCache;
+    }
+
     public static java.util.Map<String, net.townymap.model.EarthMcPlayerData> onlinePlayerStats() {
         long now = System.currentTimeMillis();
         // 2 minutes rather than 1: the online set barely changes in that window, and this is fetched

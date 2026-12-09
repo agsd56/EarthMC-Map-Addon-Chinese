@@ -279,6 +279,11 @@ public class TownyMapConfigScreen extends Screen {
                         v -> cfg.mapWorldMode = v),
                 () -> cfg.mapWorldMode == DEFAULTS.mapWorldMode,
                 () -> cfg.mapWorldMode = DEFAULTS.mapWorldMode);
+        option("打开地图位置", cycle(cfg.worldMapOpenAt, new int[]{0, 1},
+                        TownyMapConfigScreen::worldMapOpenAtText,
+                        v -> cfg.worldMapOpenAt = v),
+                () -> cfg.worldMapOpenAt == DEFAULTS.worldMapOpenAt,
+                () -> cfg.worldMapOpenAt = DEFAULTS.worldMapOpenAt);
         option("数据新鲜度提示", onOff(cfg.dataStatusEnabled, v -> cfg.dataStatusEnabled = v),
                 () -> cfg.dataStatusEnabled == DEFAULTS.dataStatusEnabled,
                 () -> cfg.dataStatusEnabled = DEFAULTS.dataStatusEnabled);
@@ -1069,6 +1074,13 @@ public class TownyMapConfigScreen extends Screen {
     }
 
     /** Auto follows the dimension you are in; the others pin the map to one squaremap world. */
+    private static Component worldMapOpenAtText(Integer mode) {
+        return Component.literal(switch (mode) {
+            case 1 -> "上次位置";
+            default -> "我的位置";
+        });
+    }
+
     private static Component mapWorldModeText(Integer mode) {
         return Component.literal(switch (mode) {
             case 1 -> "Terra Nostra";
