@@ -27,9 +27,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -88,12 +90,29 @@ public class SquaremapApiClient {
     private static final Pattern POPUP_MAYOR =
             Pattern.compile("(?is)Mayor:\\s*<b[^>]*>(.*?)</b>");
     // Nation from the tooltip: "<b>Town</b> (Member of X)" or "(Capital of X)". Absent for nationless towns.
-    // Group 1 = Member|Capital (kept so capitals can read "Capital of X" like the right-click title).
+    // Group 1 = Member|Capital, group 2 = the nation, and the two are deliberately kept APART. Group 2
+    // alone goes into townNations, because nearly everything that asks a town for its nation is matching,
+    // grouping or counting it -- and a capital whose nation read "Capital of X" matched nothing, split its
+    // nation's row in the Stats tables in two and left its residents colourless on the map. Group 1 goes
+    // into capitalTowns, and getTownNationLabel puts the two back together for the titles that want it.
+    /** The town board, the one italic line in the popup: "<i>De Nile is a river in Egypt.</i>".
+     *  Exactly one {@code <i>} appears per popup across all 5,801 of them, and its text matches the
+     *  API's own {@code board} verbatim. No unescaping: squaremap emits no HTML entities at all in
+     *  this file, and the mayor, nation and founded parsers beside this one make the same assumption. */
+    private static final Pattern POPUP_BOARD =
+            Pattern.compile("(?is)<i>(.*?)</i>");
+    /** "Founded: <b>May 8 2026</b>" -- the same date string the API's timestamps format to. */
+    private static final Pattern POPUP_FOUNDED =
+            Pattern.compile("(?is)Founded:\\s*<b[^>]*>(.*?)</b>");
+    private static final Pattern POPUP_PVP =
+            Pattern.compile("(?is)PVP:\\s*<b[^>]*>\\s*(true|false)\\s*</b>");
+    private static final Pattern POPUP_PUBLIC =
+            Pattern.compile("(?is)Public:\\s*<b[^>]*>\\s*(true|false)\\s*</b>");
+
     private static final Pattern POPUP_NATION =
             Pattern.compile("(?is)\\(\\s*(Member|Capital) of\\s+(.*?)\\)");
 
     private final TownyMapConfig config;
-    private final HttpClient http;
     private final ScheduledExecutorService scheduler;
     private final ExecutorService fetchExecutor;
 
@@ -128,6 +147,12 @@ public class SquaremapApiClient {
     private volatile Map<String, PlayerHistoryEntry> playerHistory = Map.of();
     private volatile Map<String, String> townMayors  = Map.of();   // townKey → mayor, parsed from popups
     private volatile Map<String, Integer> townResidents = Map.of(); // townKey → resident count, from popups
+    /** townKey -> chunks claimed, counted from the map's own borders. See {@link #getTownChunks}. */
+    private volatile Map<String, Integer> townChunks = Map.of();
+    /** townKey -> the rest of what the popup states outright. See {@link MapTownFacts}. */
+    private volatile Map<String, MapTownFacts> townFacts = Map.of();
+    /** nation (lower case) -> the totals across its towns. See {@link MapNationFacts}. */
+    private volatile Map<String, MapNationFacts> nationFacts = Map.of();
     /**
      * Lower-cased player name → the town whose roster lists them, built from the same popups.
      *
@@ -138,6 +163,11 @@ public class SquaremapApiClient {
     private volatile Map<String, String> residentTowns = Map.of();
     private volatile Map<String, String> residentNations = Map.of();
     private volatile Map<String, String> townNations = Map.of();   // townKey → nation, parsed from tooltips
+    /** Town keys whose tooltip read "Capital of" rather than "Member of". The nation's name is in
+     *  townNations either way; only a title and the capital test itself need to know which it was. */
+    private volatile Set<String> capitalTowns = Set.of();
+    /** townKey -> the capital's name as the map spells it, for display beside its star. */
+    private volatile Map<String, String> capitalDisplayNames = Map.of();
 
     private final AtomicBoolean markerFetchRunning = new AtomicBoolean(false);
     private final AtomicBoolean playerFetchRunning = new AtomicBoolean(false);
@@ -162,7 +192,18 @@ public class SquaremapApiClient {
      * nobody wanted, and reading the header means that if EarthMC ever raises it to shed load we slow
      * down on our own instead of waiting for a mod update.
      */
+    /**
+     * Records how long a document may be reused, from responses that actually are that document.
+     *
+     * <p>Errors are skipped, and the reason is sharp. This value becomes a floor on how often the
+     * resource is fetched, and an error page is entitled to its own caching rules -- a Cloudflare
+     * block or a rate-limit page carrying max-age=86400 would have pinned the claims poll to once a
+     * day for the rest of the session. The failure would then outlive whatever caused it, with the
+     * addon quietly declining to retry for hours and nothing on screen to say why.
+     */
     private void noteCachePolicy(String url, HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        if (code != 200 && code != 304) return;
         String cc = resp.headers().firstValue("Cache-Control").orElse(null);
         if (cc == null) return;
         String lower = cc.toLowerCase(java.util.Locale.ROOT);
@@ -199,16 +240,21 @@ public class SquaremapApiClient {
     /** Unique instance: get() returns this when the server said 304, so it is distinct from any body. */
     private static final String NOT_MODIFIED = new String("__not_modified__");
     private volatile boolean markerFetchFailing = false;
+
+    /**
+     * Why the claims fetch last failed, in a few words, or null when it is working.
+     *
+     * <p>"Claims unavailable" on its own is a dead end for whoever has to act on it: a timeout, a
+     * blocked host and an HTTP 403 all read identically, and only one of them is anybody's fault.
+     * The reason was already being logged -- it was just thrown away before reaching the screen.
+     */
+    private volatile String markerFailure = null;
     private volatile long lastMarkerTickCheckMs = 0;
     private volatile long lastPlayerFetchMs = 0;
 
     public SquaremapApiClient(TownyMapConfig config) {
         this.config = config;
         this.fetchExecutor = Executors.newVirtualThreadPerTaskExecutor();
-        this.http   = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .executor(fetchExecutor)
-                .build();
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "TownyMap-Scheduler");
             t.setDaemon(true);
@@ -327,6 +373,7 @@ public class SquaremapApiClient {
     public long lastClaimsSuccessMs()           { return lastMarkerSuccessMs; }
     /** True if the most recent claims fetch failed; cleared by the next one that succeeds. */
     public boolean isClaimsFetchFailing()       { return markerFetchFailing; }
+    public String claimsFailure()               { return markerFailure; }
     public void setArchiveTowns(List<TownData> t) { archiveTowns = t == null ? null : List.copyOf(t); }
     public void clearArchive()                  { archiveTowns = null; lastMarkerFetchMs = 0; }
     /** Resident count parsed from the squaremap popup, or -1 if that town's popup had none. */
@@ -337,8 +384,92 @@ public class SquaremapApiClient {
     }
 
     /** Mayor parsed from the squaremap popup for this town key, or null if unknown. */
+    /**
+     * Chunks claimed by one town, counted from the borders the map already publishes -- no request,
+     * where the API would otherwise be asked.
+     *
+     * <p>The borders ARE the claim boundary, so the area they enclose divided by 256 (16x16 blocks to
+     * a chunk) is the claim count. Summed over every world: a town's Moon outposts count toward its
+     * total, and the overworld markers alone fall short by exactly those.
+     *
+     * <p>Measured against the API over 267 towns, including all 54 whose rings nest: 266 exact. The
+     * one miss is a border that pinches shut around an unclaimed pocket, which no ring-level rule can
+     * see. A caller holding a figure the API has already given should prefer that one.
+     *
+     * @return the chunk count, or -1 for a town the map has no geometry for.
+     */
+    public int getTownChunks(String townKey) {
+        if (townKey == null) return -1;
+        Integer n = townChunks.get(townKey);
+        return n == null ? -1 : n;
+    }
+
+    /**
+     * What a town's own popup states outright, with no API call behind any of it.
+     *
+     * <p>These are the fields squaremap prints in full; everything else on a town card -- its balance,
+     * whether it is open or for sale, how much it may claim -- exists only in the API.
+     */
+    public record MapTownFacts(String board, String founded, boolean pvp, boolean isPublic) {}
+
+    /**
+     * What the map alone can say about a nation, added up from the towns that name it.
+     *
+     * <p>Nations are not markers -- only towns are -- so everything here is a total over the towns
+     * whose tooltip says they belong. That covers the capital, the town count, the resident roll and
+     * the claimed area. A nation's king, its founding date, its balance and its chunk bonus appear
+     * nowhere on the map and need the API.
+     *
+     * <p>Built once per markers refresh rather than per frame: the card that reads it is rebuilt
+     * every frame the panel is open, and this walks every town on the server.
+     */
+    public record MapNationFacts(String capital, int townCount, int residentCount, int chunkCount) {}
+
+    /** @return the map's totals for this nation, or null if no town names it. */
+    public MapNationFacts getNationFacts(String nationName) {
+        if (nationName == null || nationName.isBlank()) return null;
+        return nationFacts.get(nationName.toLowerCase(Locale.ROOT));
+    }
+
+    /** @return the popup's own facts for this town, or null if the map has none. */
+    public MapTownFacts getTownFacts(String townKey) {
+        return townKey == null ? null : townFacts.get(townKey);
+    }
+
+    /**
+     * Each nation's capital, as the map itself names it: nation (lower case) -> capital town name.
+     * Built from the "(Capital of X)" tooltips, so the capital stars can be drawn with no API key.
+     */
+    public Map<String, String> nationCapitals() {
+        Map<String, String> out = new HashMap<>();
+        for (String townKey : capitalTowns) {
+            String nation = townNations.get(townKey);
+            String display = capitalDisplayNames.get(townKey);
+            if (nation != null && !nation.isBlank() && display != null) {
+                out.put(nation.toLowerCase(Locale.ROOT), display);
+            }
+        }
+        return out;
+    }
+
     public String getTownMayor(String townKey) { return townKey == null ? null : townMayors.get(townKey); }
+    /**
+     * The town's nation, plain: "Switzerland", never "Capital of Switzerland".
+     *
+     * <p>This is the form to match, group and count by. {@link #getTownNationLabel} is for the two titles
+     * that show the capital in words.
+     */
     public String getTownNation(String townKey) { return townKey == null ? null : townNations.get(townKey); }
+
+    /** Whether the town is its nation's capital, as its own squaremap tooltip said. */
+    public boolean isTownCapital(String townKey) { return townKey != null && capitalTowns.contains(townKey); }
+
+    /** The nation as a title -- "Capital of Switzerland" for a capital, otherwise just the nation. */
+    public String getTownNationLabel(String townKey) {
+        String nation = getTownNation(townKey);
+        if (nation == null) return null;
+        return isTownCapital(townKey) ? "Capital of " + nation : nation;
+    }
     /** Players on the world the map is showing. */
     public List<PlayerMarker> getPlayers() { return getPlayers(TownyMapMod.activeWorldKey()); }
 
@@ -472,7 +603,7 @@ public class SquaremapApiClient {
      * buys anything on the world map, where dots are watched moving across a wide view. On the minimap
      * alone, where they are a handful of pixels near the player, a slower poll is not visible.
      *
-     * <p>It also spends the API rate limit (180 requests a minute, counted against the key), and one
+     * <p>It also spends the API rate limit (180 requests a minute, per client -- no key involved), and one
      * poll a second is a third of it before any town or nation lookup, which is the other reason not
      * to go faster.
      *
@@ -509,6 +640,13 @@ public class SquaremapApiClient {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
         out.add(TownyMapMod.activeWorldKey());
         out.add(TownyMapMod.playerWorldResolved());
+        // Both of EarthMC's worlds, always -- a town's claim total spans them, and its roster is
+        // published in each. Loading only the world on screen undercounted every town with a Moon
+        // outpost: Nile read 465 chunks against the API's 484, the missing 19 being its Moon claim.
+        // Cheap to keep current: these requests are conditional, so an unchanged world costs a 304,
+        // and the Moon file is a fourteenth the size of the overworld's.
+        out.add(TownyMapMod.WORLD_OVERWORLD);
+        out.add(TownyMapMod.WORLD_MOON);
         return out;
     }
 
@@ -529,11 +667,12 @@ public class SquaremapApiClient {
      * than being mistaken for the new world's data -- and is worth keeping, not discarding.
      */
     private void fetchMarkersFor(String world) {
-        String json = get(config.markersUrl(world));
+        String json = get(config.markersUrl(world), reason -> markerFailure = reason);
         if (json == NOT_MODIFIED) {
             // Unchanged is a success: the data on screen is current, there was just nothing to send.
             lastMarkerSuccessMs = System.currentTimeMillis();
             markerFetchFailing = false;
+            markerFailure = null;
             return;
         }
         if (json == null) {
@@ -558,6 +697,7 @@ public class SquaremapApiClient {
         markersByWorld = Map.copyOf(nextMeta);
         lastMarkerSuccessMs = System.currentTimeMillis();
         markerFetchFailing = false;
+        markerFailure = null;
         if (updated != current) TownyMapMod.onTownMarkersUpdated();
     }
 
@@ -574,15 +714,32 @@ public class SquaremapApiClient {
         Map<String, String> nations = new HashMap<>();
         Map<String, Integer> residents = new HashMap<>();
         Map<String, String> residentTown = new HashMap<>();
+        Map<String, Integer> chunks = new HashMap<>();
+        Set<String> capitals = new HashSet<>();
+        Map<String, MapTownFacts> factsAll = new HashMap<>();
+        Map<String, String> capitalNamesAll = new HashMap<>();
         for (ParsedMarkers m : markersByWorld.values()) {
             mayors.putAll(m.mayors());
             nations.putAll(m.nations());
             residents.putAll(m.residents());
             residentTown.putAll(m.residentTowns());
+            capitals.addAll(m.capitals());
+            factsAll.putAll(m.facts());
+            capitalNamesAll.putAll(m.capitalNames());
+            // Chunks are the one value that SUMS rather than replaces: the roster in a Moon popup is
+            // the whole town's, but the claim drawn there is only the part of it on the Moon.
+            for (TownData t : m.towns()) {
+                chunks.merge(t.name().toLowerCase(Locale.ROOT), t.approximateChunks(), Integer::sum);
+            }
         }
         townMayors = Map.copyOf(mayors);
         townNations = Map.copyOf(nations);
+        capitalTowns = Set.copyOf(capitals);
         townResidents = Map.copyOf(residents);
+        townChunks = Map.copyOf(chunks);
+        townFacts = Map.copyOf(factsAll);
+        capitalDisplayNames = Map.copyOf(capitalNamesAll);
+        nationFacts = Map.copyOf(buildNationFacts(nations, residents, chunks, capitalNamesAll));
         residentTowns = Map.copyOf(residentTown);
         // Resident -> nation, resolved once here rather than per player per frame. The town value is a
         // display name and townNations is keyed lower-case, so this is where the one lower-casing goes.
@@ -626,15 +783,34 @@ public class SquaremapApiClient {
         return changed ? List.copyOf(merged) : current;
     }
 
+    /** How long EarthMC's copy is used after the map's fails, before the map's is tried again. */
+    private static final long PLAYERS_FALLBACK_MS = 300_000L;
+    private volatile long playersFallbackUntil = 0L;
+    private final java.util.concurrent.atomic.AtomicBoolean playersFallbackLogged =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     private void fetchPlayers() {
         try {
-            String json = get(config.playersUrl());
+            long now = System.currentTimeMillis();
+            // Exactly one request per poll either way. The switch is stamped before the request that
+            // would justify it, so a feed that is simply down can never turn this into a retry loop.
+            boolean onFallback = now < playersFallbackUntil;
+            String url = onFallback ? config.playersFallbackUrl() : config.playersUrl();
+            String json = get(url);
             if (json == NOT_MODIFIED) return;   // same positions as last poll; nothing to re-parse
-            if (json != null) {
-                List<PlayerMarker> parsed = List.copyOf(parsePlayers(json));
-                players = parsed;
-                rememberPlayers(parsed);
+            if (json == null) {
+                if (!onFallback) {
+                    playersFallbackUntil = now + PLAYERS_FALLBACK_MS;
+                    if (playersFallbackLogged.compareAndSet(false, true)) {
+                        LOGGER.info("[TownyMap] The map's player feed is not answering; falling back to"
+                                + " EarthMC's copy. The map's will be tried again periodically.");
+                    }
+                }
+                return;
             }
+            List<PlayerMarker> parsed = List.copyOf(parsePlayers(json));
+            players = parsed;
+            rememberPlayers(parsed);
         } finally {
             playerFetchRunning.set(false);
         }
@@ -705,40 +881,138 @@ public class SquaremapApiClient {
      * marginal connection shows up as "Connection reset" or a timed-out tile part way through -- the
      * transfer simply does not finish. squaremap has always offered gzip; we just never asked.
      */
-    private String get(String url) {
+    private String get(String url) { return get(url, null); }
+
+    /**
+     * @param onFailure told why, in a few words, when this returns null. Passed in rather than kept
+     *                  in a field because this method serves claims, the player feed and the tile
+     *                  settings, and a shared field would have each overwriting the others' reason.
+     */
+    private String get(String url, java.util.function.Consumer<String> onFailure) {
+        try {
+            return unwrap(send(url), url, onFailure);
+        } catch (Exception e) {
+            // A connection that never completed may be the address family rather than the server.
+            // Probing both and retrying costs one round trip, once, and is the difference between
+            // a working map and a blank one on a machine whose IPv6 is advertised but not routed.
+            if (net.townymap.util.HttpStack.isConnectFailure(e)
+                    && net.townymap.util.HttpStack.onConnectFailure(hostOf(url))) {
+                try {
+                    return unwrap(send(url), url, onFailure);
+                } catch (Exception retried) {
+                    return reportFailure(url, retried, onFailure);
+                }
+            }
+            return reportFailure(url, e, onFailure);
+        }
+    }
+
+    /** The body, {@link #NOT_MODIFIED}, or a {@code failure} when the server answered with neither. */
+    private record Fetch(String body, String failure) {}
+
+    private Fetch send(String url) throws Exception {
         // Serves two hosts since 2026-11-03: squaremap for claims and imagery, EarthMC's API host for
         // the player feed that replaced tiles/players.json. Neither is authenticated.
-        try {
-            HttpRequest.Builder reqB = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(20))
-                    .header("User-Agent", net.townymap.util.UserAgent.get())
-                    .header("Accept-Encoding", "gzip")
-                    .GET();
-            // "Only send it if it changed since the copy I already have." markers.json regenerates every
-            // couple of minutes while we poll every 60s, so most polls come back 304 with an empty body
-            // instead of 1.4 MB. The ETag must be the one from a gzipped response -- the server issues a
-            // different tag per encoding, and mixing them silently defeats the whole thing.
-            String prior = etags.get(url);
-            if (prior != null) reqB.header("If-None-Match", prior);
-            // The player feed revalidates by date instead: no ETag, but it does honour If-Modified-Since,
-            // which the squaremap file it replaced never did. Worth asking for at a poll a second.
-            String since = lastModified.get(url);
-            if (prior == null && since != null) reqB.header("If-Modified-Since", since);
-            HttpRequest req = reqB.build();
-            HttpResponse<byte[]> resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
-            noteCachePolicy(url, resp);
-            if (resp.statusCode() == 304) return NOT_MODIFIED;
-            if (resp.statusCode() == 200) {
-                resp.headers().firstValue("ETag").ifPresent(tag -> etags.put(url, tag));
-                resp.headers().firstValue("Last-Modified").ifPresent(d -> lastModified.put(url, d));
-                return decodeBody(resp);
-            }
-            LOGGER.warn("[TownyMap] HTTP {} from {}", resp.statusCode(), url);
-        } catch (Exception e) {
-            LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+        HttpRequest.Builder reqB = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(20))
+                .header("User-Agent", net.townymap.util.UserAgent.get())
+                .header("Accept-Encoding", "gzip")
+                .GET();
+        // "Only send it if it changed since the copy I already have." markers.json regenerates every
+        // couple of minutes while we poll every 60s, so most polls come back 304 with an empty body
+        // instead of 1.4 MB. The ETag must be the one from a gzipped response -- the server issues a
+        // different tag per encoding, and mixing them silently defeats the whole thing.
+        String prior = etags.get(url);
+        if (prior != null) reqB.header("If-None-Match", prior);
+        // The player feed revalidates by date instead: no ETag, but it does honour If-Modified-Since,
+        // which the squaremap file it replaced never did. Worth asking for at a poll a second.
+        String since = lastModified.get(url);
+        if (prior == null && since != null) reqB.header("If-Modified-Since", since);
+        // Taken per request rather than held, so a family switch reaches every caller at once.
+        HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client()
+                .send(reqB.build(), HttpResponse.BodyHandlers.ofByteArray());
+        noteCachePolicy(url, resp);
+        if (resp.statusCode() == 304) return new Fetch(NOT_MODIFIED, null);
+        if (resp.statusCode() == 200) {
+            resp.headers().firstValue("ETag").ifPresent(tag -> etags.put(url, tag));
+            resp.headers().firstValue("Last-Modified").ifPresent(d -> lastModified.put(url, d));
+            return new Fetch(decodeBody(resp), null);
         }
+        return new Fetch(null, statusReason(resp));
+    }
+
+    private String unwrap(Fetch f, String url, java.util.function.Consumer<String> onFailure) {
+        if (f.failure() == null) {
+            // The far end answered, so whatever path carried it is working.
+            net.townymap.util.HttpStack.noteSuccess();
+            return f.body();
+        }
+        LOGGER.warn("[TownyMap] {} from {}", f.failure(), url);
+        if (onFailure != null) onFailure.accept(f.failure());
         return null;
+    }
+
+    private String reportFailure(String url, Exception e, java.util.function.Consumer<String> onFailure) {
+        LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+        if (onFailure != null) onFailure.accept(describeWithStack(e));
+        return null;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            return URI.create(url).getHost();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Names a Cloudflare block as one, because it is the one failure here that is nobody's bug.
+     *
+     * <p>The map sits behind Cloudflare, so a player whose address it has decided to challenge gets
+     * a refusal on every request to that host -- markers, tiles, all of it -- which presents as the
+     * addon being broken and survives reinstalling it, since the addon was never the problem. Left
+     * as a bare "HTTP 403" that costs somebody an afternoon. Named, it is answerable in a sentence.
+     *
+     * <p>Only the statuses Cloudflare actually refuses with, so an ordinary 404 from a mistyped
+     * world still reads as a 404.
+     */
+    private static String statusReason(HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        boolean cloudflare = resp.headers().firstValue("server")
+                .map(v -> v.toLowerCase(java.util.Locale.ROOT).contains("cloudflare"))
+                .orElse(false);
+        if (cloudflare && (code == 403 || code == 429 || code == 503)) {
+            return "被 Cloudflare 拦截 (HTTP " + code + ")";
+        }
+        return "HTTP " + code;
+    }
+
+    /**
+     * A failure in words a player can act on.
+     *
+     * <p>The exception's own message is either empty or a class name and a host, neither of which
+     * tells somebody whether to wait, check their firewall, or report it.
+     */
+    private static String describe(Exception e) {
+        if (e instanceof java.net.http.HttpTimeoutException
+                || e instanceof java.net.SocketTimeoutException) return "请求超时";
+        if (e instanceof java.net.UnknownHostException) return "未找到主机";
+        if (e instanceof java.net.ConnectException) return "连接被拒绝";
+        if (e instanceof javax.net.ssl.SSLException) return "TLS 错误";
+        if (e instanceof java.io.IOException && e.getMessage() != null
+                && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("reset")) {
+            return "连接被重置";
+        }
+        return e.getClass().getSimpleName();
+    }
+
+    /** The reason, plus what was learned about the network if anything was. */
+    private static String describeWithStack(Exception e) {
+        String why = describe(e);
+        String diag = net.townymap.util.HttpStack.diagnosis();
+        return diag == null ? why : why + " -- " + diag;
     }
 
     /** Inflates the body when the server honoured our gzip request; returns plain text otherwise. */
@@ -761,21 +1035,28 @@ public class SquaremapApiClient {
      */
     /** One world's parsed markers: polygons plus the town-identity maps read out of the popups. */
     private record ParsedMarkers(List<TownData> towns, Map<String, String> mayors,
-                                 Map<String, String> nations, Map<String, Integer> residents,
-                                 Map<String, String> residentTowns) {}
+                                 Map<String, String> nations, Set<String> capitals,
+                                 Map<String, Integer> residents,
+                                 Map<String, String> residentTowns,
+                                 Map<String, MapTownFacts> facts,
+                                 Map<String, String> capitalNames) {}
 
     private ParsedMarkers parseMarkers(String json) {
         List<TownData> towns = new ArrayList<>();
         Map<String, String> mayors = new HashMap<>();
         Map<String, Integer> residents = new HashMap<>();
+        Map<String, MapTownFacts> facts = new HashMap<>();
+        Map<String, String> capitalNames = new HashMap<>();
         Map<String, String> residentTown = new HashMap<>();
         int markerFailures = 0;
         Map<String, String> nations = new HashMap<>();
+        Set<String> capitals = new HashSet<>();
         try {
             JsonElement root = JsonParser.parseString(json);
             if (!root.isJsonArray()) {
                 LOGGER.warn("[TownyMap] markers.json: expected top-level array");
-                return new ParsedMarkers(towns, Map.of(), Map.of(), Map.of(), Map.of());
+                return new ParsedMarkers(towns, Map.of(), Map.of(), Set.of(), Map.of(), Map.of(),
+                        Map.of(), Map.of());
             }
 
             for (JsonElement layerEl : root.getAsJsonArray()) {
@@ -808,6 +1089,11 @@ public class SquaremapApiClient {
                     }
 
                     if (!name.equals("?")) {
+                        MapTownFacts f = extractPopupFacts(getString(m, "popup"));
+                        if (f != null) facts.putIfAbsent(name.toLowerCase(Locale.ROOT), f);
+                    }
+
+                    if (!name.equals("?")) {
                         for (String r : extractPopupResidentNames(getString(m, "popup"))) {
                             residentTown.putIfAbsent(r.toLowerCase(Locale.ROOT), name);
                         }
@@ -816,6 +1102,10 @@ public class SquaremapApiClient {
                     String nation = extractNation(tooltip);
                     if (nation != null && !name.equals("?")) {
                         nations.put(name.toLowerCase(Locale.ROOT), nation);
+                        if (isCapitalTooltip(tooltip)) {
+                            capitals.add(name.toLowerCase(Locale.ROOT));
+                            capitalNames.put(name.toLowerCase(Locale.ROOT), name);
+                        }
                     }
 
                     // squaremap ships the stroke colour ("color") and the interior colour ("fillColor")
@@ -855,8 +1145,9 @@ public class SquaremapApiClient {
         if (markerFailures > 0) {
             LOGGER.warn("[TownyMap] Skipped {} unparseable town markers", markerFailures);
         }
-        return new ParsedMarkers(towns, Map.copyOf(mayors), Map.copyOf(nations),
-                Map.copyOf(residents), Map.copyOf(residentTown));
+        return new ParsedMarkers(towns, Map.copyOf(mayors), Map.copyOf(nations), Set.copyOf(capitals),
+                Map.copyOf(residents), Map.copyOf(residentTown), Map.copyOf(facts),
+                Map.copyOf(capitalNames));
     }
 
     private int[][] parseRing(JsonArray arr) {
@@ -1028,9 +1319,57 @@ public class SquaremapApiClient {
         if (!m.find()) return null;
         String nation = stripHtml(m.group(2));
         if (nation == null || nation.isBlank() || nation.equalsIgnoreCase("None")) return null;
-        nation = nation.trim();
-        // Match the right-click title: capitals read "Capital of X", members just "X".
-        return "Capital".equalsIgnoreCase(m.group(1)) ? "Capital of " + nation : nation;
+        return nation.trim();
+    }
+
+    /** Whether the tooltip's nation clause said "Capital of" -- see POPUP_NATION for why it is separate. */
+    /**
+     * Rolls the per-town lookups up into per-nation totals.
+     *
+     * <p>Takes the maps being built rather than the volatile fields, so it sees this refresh's data
+     * and not whatever the last one happened to leave behind.
+     */
+    private static Map<String, MapNationFacts> buildNationFacts(Map<String, String> nations,
+                                                                Map<String, Integer> residents,
+                                                                Map<String, Integer> chunks,
+                                                                Map<String, String> capitalNames) {
+        record Acc(int towns, int residents, int chunks, String capital) {}
+        Map<String, Acc> acc = new HashMap<>();
+        for (Map.Entry<String, String> e : nations.entrySet()) {
+            String townKey = e.getKey();
+            String nationKey = e.getValue().toLowerCase(Locale.ROOT);
+            Acc a = acc.getOrDefault(nationKey, new Acc(0, 0, 0, ""));
+            String capital = capitalNames.containsKey(townKey) ? capitalNames.get(townKey) : a.capital();
+            acc.put(nationKey, new Acc(
+                    a.towns() + 1,
+                    a.residents() + Math.max(0, residents.getOrDefault(townKey, 0)),
+                    a.chunks() + Math.max(0, chunks.getOrDefault(townKey, 0)),
+                    capital));
+        }
+        Map<String, MapNationFacts> out = new HashMap<>(acc.size());
+        acc.forEach((k, a) -> out.put(k, new MapNationFacts(a.capital(), a.towns(), a.residents(), a.chunks())));
+        return out;
+    }
+
+    /** Founded / PVP / Public, straight out of the popup. Null when the popup has none of them. */
+    private static MapTownFacts extractPopupFacts(String popupHtml) {
+        if (popupHtml == null || popupHtml.isEmpty()) return null;
+        Matcher bd = POPUP_BOARD.matcher(popupHtml);
+        String board = bd.find() ? HTML_TAG.matcher(bd.group(1)).replaceAll("").trim() : "";
+        Matcher f = POPUP_FOUNDED.matcher(popupHtml);
+        String founded = f.find() ? HTML_TAG.matcher(f.group(1)).replaceAll("").trim() : "";
+        Matcher pv = POPUP_PVP.matcher(popupHtml);
+        boolean pvp = pv.find() && "true".equalsIgnoreCase(pv.group(1));
+        Matcher pb = POPUP_PUBLIC.matcher(popupHtml);
+        boolean isPublic = pb.find() && "true".equalsIgnoreCase(pb.group(1));
+        if (board.isEmpty() && founded.isEmpty() && !pvp && !isPublic) return null;   // nothing to store
+        return new MapTownFacts(board, founded, pvp, isPublic);
+    }
+
+    private static boolean isCapitalTooltip(String tooltipHtml) {
+        if (tooltipHtml == null) return false;
+        Matcher m = POPUP_NATION.matcher(tooltipHtml);
+        return m.find() && "Capital".equalsIgnoreCase(m.group(1));
     }
 
     private static String extractBoldText(String html) {

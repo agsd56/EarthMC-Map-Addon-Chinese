@@ -120,7 +120,7 @@ public abstract class MixinGuiMap {
         // Clear the search bar when the map is reopened (new GuiMap instance) or panned. Tracked on the
         // raw camera every frame, regardless of dimension. jumpTo() suppresses the next pan-clear so that
         // centre-on-select doesn't wipe the bar.
-        TownyMapMod.noteWorldMapInjectAlive();
+        TownyMapMod.noteWorldMapSurfaceAlive();
         TownyMapMod.onWorldMapFrame(this, cameraX, cameraZ);
         // A world switch leaves the camera at coordinates belonging to the world we left. Re-aim before
         // anything is drawn, and suppress the pan-clear so it does not read as the user panning.
@@ -172,6 +172,58 @@ public abstract class MixinGuiMap {
         return (TownyMapMod.getConfig() != null && TownyMapMod.getConfig().worldMapOverview)
                 ? original / 8.0
                 : original;
+    }
+
+    /**
+     * Liveness only, so the health check has a signal that does not depend on what Xaero decides to
+     * draw.
+     *
+     * <p>The other two pings sit where they happened to be useful: one at the player-arrow field read,
+     * which Xaero skips entirely when the map UI is hidden, and one in renderPreDropdown. Anchoring
+     * "are our hooks alive?" on either meant a normal Xaero setting could make us announce that Xaero
+     * was incompatible. This one is at the head of the method the whole overlay hangs off, so it fires
+     * on every frame the map draws, and stops only when the thing we actually depend on has moved --
+     * which is exactly what the check is for.
+     */
+    @Inject(require = 0, method = "extractRenderState", at = @At("HEAD"), remap = false)
+    private void onExtractRenderStateHead(GuiGraphicsExtractor ctx, int mouseX, int mouseY,
+                                          float delta, CallbackInfo ci) {
+        TownyMapMod.noteWorldMapInjectAlive();
+        restoreCameraOnOpen();
+    }
+
+    /** One shot per GuiMap: the camera restore only concerns the first frame this instance draws. */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean townymap$cameraRestoreDone = false;
+
+    /**
+     * "Open At: Last Location" -- puts the camera back where it was left rather than on the player.
+     *
+     * <p>Xaero has no such setting: its constructor sets shouldResetCameraPos unconditionally, so every
+     * open snaps to the player. Clearing that flag with the camera already written is all it takes.
+     *
+     * <p>This has to be the HEAD of extractRenderState and nowhere else. Xaero's snap is near the top of
+     * that method and everything the map draws reads cameraX after it, so restoring from either of our
+     * later anchors would show one frame at the player's position -- and renderPreDropdown records the
+     * camera for this world, which would have overwritten the very value we came to read.
+     *
+     * <p>The attached-camera lock wins while the map shows the world the player is in: that switch
+     * means "follow me", and someone who turned it on is asking for the player's position whatever
+     * this setting says. Off-world it is ignored, because applyPendingRecentre clears it a few lines
+     * later anyway -- honouring it there would only mean one frame drawn at the player's coordinates
+     * in a world they are not standing in.
+     */
+    private void restoreCameraOnOpen() {
+        if (townymap$cameraRestoreDone) return;
+        townymap$cameraRestoreDone = true;   // one attempt, whether or not there was anywhere to go
+        if (attachedCamera && !TownyMapMod.pinWorldMapCamera()) return;
+        double[] camera = TownyMapMod.worldMapOpenCamera();
+        if (camera == null) return;
+        double dimScale = TownyMapMod.worldMapCoordinateScale();
+        if (dimScale <= 0.0) return;
+        cameraX = camera[0] / dimScale;
+        cameraZ = camera[1] / dimScale;
+        shouldResetCameraPos = false;
     }
 
     @Inject(require = 0, method = "renderPreDropdown", at = @At("HEAD"), remap = false)
@@ -539,6 +591,28 @@ public abstract class MixinGuiMap {
             }
         } catch (Exception e) {
             logOnce(CLICK_ERROR_LOGGED, "Failed to handle Xaero world-map click", e);
+        }
+    }
+
+    /**
+     * The search bar's hint/history stack scrolls on the wheel.
+     *
+     * <p>Cancels only when the overlay says the cursor was on the stack; every other wheel event falls
+     * through to Xaero, which zooms the map. Swallowing one near the middle of the screen for any other
+     * reason would make the map feel broken.
+     */
+    @Inject(require = 0, method = "mouseScrolled", at = @At("HEAD"), remap = false, cancellable = true)
+    private void onMouseScrolled(double mouseX, double mouseY, double horizontal, double vertical,
+                                 CallbackInfoReturnable<Boolean> cir) {
+        if (TownyMapMod.isAccessBlocked()) return;   // let Xaero handle it as if we were not installed
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            int sw = mc.getWindow().getGuiScaledWidth();
+            if (TownyMapMod.onTownSearchScroll(mouseX, mouseY, vertical, sw)) {
+                cir.setReturnValue(true);
+            }
+        } catch (Exception e) {
+            logOnce(CLICK_ERROR_LOGGED, "Failed to handle Xaero world-map scroll", e);
         }
     }
 

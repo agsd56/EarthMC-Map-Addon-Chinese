@@ -55,8 +55,21 @@ public class DetailScreen extends Screen {
     /** Flag chips: filled when on, outlined when off. */
     public record Chips(List<String> labels, List<Boolean> states) implements Block {}
     public record Rule() implements Block {}
-    /** Collapsible list of clickable names. */
-    public record NameList(String title, List<Ref> refs) implements Block {}
+    /**
+      * Collapsible list of clickable names.
+      *
+      * <p>The first {@code onlineCount} of them were online when the page was built, because
+      * {@code DetailPages.addNames} sorts them to the front. Holding a count rather than a set of
+      * names is what makes this cheap: being online becomes an index comparison, with no lookup
+      * and no allocation, which matters because the header is drawn every frame whether the list
+      * is open or not. Asking a set instead cost a lower-cased copy of every name in the list, 60
+      * times a second -- unnoticeable for five outlaws and crippling for two hundred residents.
+      */
+     public record NameList(String title, List<Ref> refs, int onlineCount) implements Block {
+         public NameList(String title, List<Ref> refs) { this(title, refs, 0); }
+
+         public boolean isOnline(int index) { return index < onlineCount; }
+     }
     /** Collapsible list of plain text lines (warps, pacts). */
     public record LineList(String title, List<String> lines) implements Block {}
     /** One rank and the players holding it. */
@@ -233,6 +246,21 @@ public class DetailScreen extends Screen {
      * Berlin above Bergamo_Nuovo rather than whichever the underlying list happened to hold first.
      * Towns edge out nations, which edge out players, at equal quality.
      */
+    /**
+     * A hit opened from this screen's search box joins the same history the map's search bar keeps, so
+     * the two surfaces share one list. Only here, not inside {@code openDetail}: following a link from
+     * one page to the next is browsing, and recording it would bury what you actually searched for.
+     */
+    private void rememberSearchHit(Ref ref) {
+        String kind = switch (ref.kind()) {
+            case TOWN -> "town";
+            case NATION -> "nation";
+            case PLAYER -> "player";
+            default -> null;         // alliances and the stats pages have nowhere on the map to go back to
+        };
+        if (kind != null) TownyMapMod.rememberSearch(kind, ref.name());
+    }
+
     private void recomputeSearch() {
         searchHits.clear();
         String q = searchQuery.trim().toLowerCase(java.util.Locale.ROOT);
@@ -314,6 +342,7 @@ public class DetailScreen extends Screen {
             if ((k == org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER || k == org.lwjgl.glfw.GLFW.GLFW_KEY_KP_ENTER)
                     && !searchHits.isEmpty()) {
                 Ref best = searchHits.get(0);
+                rememberSearchHit(best);
                 TownyMapMod.openDetail(best.kind(), best.name(), this);
                 return true;
             }
@@ -606,7 +635,17 @@ public class DetailScreen extends Screen {
             ctx.text(this.font, (isOpen ? "\u25be " : "\u25b8 ") + title, cLeft + 6, y,
                     isOpen ? 0xFFFFFFFF : VALUE, false);
             String c = String.valueOf(count);
-            ctx.text(this.font, c, cRight - this.font.width(c), y, LABEL, false);
+            int cx = cRight - this.font.width(c);
+            ctx.text(this.font, c, cx, y, LABEL, false);
+            // Beside the total, so "how many of them are about" is answerable without opening the
+            // list at all -- which for a nation of two hundred is the only way it gets answered.
+            if (body instanceof NameList nl) {
+                int on = nl.onlineCount();
+                if (on > 0) {
+                    String s = on + " 在线";
+                    ctx.text(this.font, s, cx - 6 - this.font.width(s), y, ON_FG, false);
+                }
+            }
             hits.add(new Hit(cLeft - 5, y - 2, cRight + 3, y + 11, null, title));
             y += 14;
             if (!isOpen) return y;
@@ -622,7 +661,9 @@ public class DetailScreen extends Screen {
                 if (x + w > cRight) { x = cLeft + 10; y += LINE; }
                 boolean hot = mouseX >= x && mouseX < x + w && mouseY >= y - 1 && mouseY < y + 9
                         && mouseY >= bodyTop() && mouseY < bodyBottom();
-                ctx.text(this.font, txt, x, y, hot ? HOVER : LINK, false);
+                // The same green the flag chips use for "on", rather than a new colour meaning the
+                // same thing. Hovering still wins, so a name never stops showing it is clickable.
+                ctx.text(this.font, txt, x, y, hot ? HOVER : nl.isOnline(i) ? ON_FG : LINK, false);
                 hits.add(new Hit(x, y - 1, x + w, y + 9, ref, null));
                 x += w + 4;
             }
@@ -708,6 +749,7 @@ public class DetailScreen extends Screen {
         for (int i = 0; i < searchHits.size() && i < searchRects.length; i++) {
             if (!within(searchRects[i], tabMx, tabMy)) continue;
             Ref ref = searchHits.get(i);
+            rememberSearchHit(ref);
             TownyMapMod.openDetail(ref.kind(), ref.name(), this);
             return true;
         }

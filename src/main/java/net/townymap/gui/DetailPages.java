@@ -74,7 +74,34 @@ public final class DetailPages {
     }
 
     private static void addNames(List<DetailScreen.Block> blocks, String title, List<String> names, Kind kind) {
-        if (names != null && !names.isEmpty()) blocks.add(new NameList(title, refs(names, kind)));
+        if (names == null || names.isEmpty()) return;
+        if (kind != Kind.PLAYER) { blocks.add(new NameList(title, refs(names, kind))); return; }
+
+        // Not in an archive. Those pages are a roster from some past date, and marking a name
+        // green because that player happens to be online today would be answering a question
+        // nobody asked of a snapshot that cannot know it.
+        java.util.Set<String> online = TownyMapMod.isArchiveMode()
+                ? java.util.Set.of() : TownyMapMod.onlineNames();
+        // Online first, and the count travels with the list instead of the names. Sorting earns
+        // its keep twice over: a colour is enough to spot three names in twenty and no use at all
+        // for three in two hundred, and once they are at the front, drawing one green is a
+        // comparison against an index rather than a set lookup on every frame.
+        List<String> ordered = names;
+        int onlineCount = 0;
+        if (!online.isEmpty()) {
+            List<String> on = new ArrayList<>();
+            List<String> off = new ArrayList<>();
+            for (String n : names) {
+                (online.contains(n.toLowerCase(Locale.ROOT)) ? on : off).add(n);
+            }
+            onlineCount = on.size();
+            if (onlineCount > 0) {
+                ordered = new ArrayList<>(names.size());
+                ordered.addAll(on);
+                ordered.addAll(off);
+            }
+        }
+        blocks.add(new NameList(title, refs(ordered, kind), onlineCount));
     }
 
     /**
@@ -507,6 +534,47 @@ public final class DetailPages {
         return out;
     }
 
+    /**
+     * The same panel from the keyless record, for when {@code /v4} will not answer.
+     *
+     * <p>Without a key the expanded panel used to say "Nothing found" for a town whose popup --
+     * still on screen behind it -- was happily showing mayor, board, bank and claims. The popup had
+     * a fallback to {@code /map/v1/town} and this path did not, so the same town was both known and
+     * missing depending on which way you opened it.
+     *
+     * <p>What /map/v1 does not carry is left out rather than drawn blank: no resident roll, no
+     * trusted or outlaw lists, no spawn, no claim limit, no founder, and no flags beyond pvp and
+     * public. A reader gets what EarthMC will give away for free and is not told the rest is empty.
+     */
+    public static Page town(net.townymap.model.MapTownData m) {
+        List<DetailScreen.Block> b = new ArrayList<>();
+        boolean hasNation = m.nation() != null && !m.nation().isBlank();
+        boolean hasMayor = m.mayor() != null && !m.mayor().isBlank() && !m.mayor().equals("?");
+
+        b.add(new Cols(List.of(
+                new Col("市长", hasMayor ? m.mayor() : "—",
+                        hasMayor ? new Ref(Kind.PLAYER, m.mayor()) : null),
+                new Col("建立", m.founded() == null || m.founded().isBlank() ? "—" : m.founded()),
+                new Col("国家", hasNation ? m.nation() : "—",
+                        hasNation ? new Ref(Kind.NATION, m.nation()) : null))));
+        addAllianceBlocks(b, hasNation ? m.nation() : "");
+
+        if (m.board() != null && !m.board().isBlank()) b.add(new DetailScreen.Wide("公告板", m.board()));
+        b.add(new Rule());
+
+        // No claim limit here, unlike the keyed page: /map/v1 gives the count and not the maximum,
+        // and "12 / ?" reads like a failure rather than a thing EarthMC withholds.
+        b.add(new Cols(List.of(
+                new Col("规模", m.claims() + " 区块"),
+                new Col("银行", money(m.balance())),
+                new Col("居民", String.valueOf(m.residents())))));
+        b.add(new Rule());
+        b.add(chips("公开", m.isPublic(), "PVP", m.pvp()));
+
+        return new Page(Kind.TOWN, m.name(), hasNation ? m.nation() : "无国家", b,
+                DiscordUrl.normalize(m.discord()), null);
+    }
+
     public static Page town(TownFullData t) {
         List<DetailScreen.Block> b = new ArrayList<>();
 
@@ -561,7 +629,7 @@ public final class DetailPages {
             List<String> w = new ArrayList<>();
             for (TownFullData.Warp warp : t.warps()) {
                 w.add(warp.name() + " — " + warp.access() + " — " + warp.x() + ", " + warp.y() + ", " + warp.z()
-                        + (warp.createdBy().isBlank() ? "" : " (by " + warp.createdBy() + ")"));
+                        + (warp.createdBy().isBlank() ? "" : " (创建者: " + warp.createdBy() + ")"));
             }
             b.add(new LineList("传送点", w));
         }
@@ -655,6 +723,50 @@ public final class DetailPages {
         b.add(new Cols(cols));
         String sub = town == null || town.isBlank() ? "" : role.toLowerCase(java.util.Locale.ROOT) + " · " + town;
         return new Page(Kind.PLAYER, name, sub, b, "", "");
+    }
+
+    /**
+     * A nation panel from the map alone, for when {@code /v4} will not answer.
+     *
+     * <p>EarthMC published a keyless endpoint for towns and nothing else, so unlike the town panel
+     * this has no request to fall back on. It is built the way {@link #alliance} is instead, out of
+     * the towns the map is already drawing: each carries its nation and its capital flag in the
+     * squaremap tooltip -- the same source the capital stars read when no key is set -- so a
+     * nation's town roll, its capital and its claimed area all come free.
+     *
+     * <p>Residents, bank, king, founding date, allies and ranks are nation-level and live only
+     * behind the key. They are left out rather than drawn empty.
+     *
+     * <p>Returns null when no town on the map claims the name, which is the honest answer for a
+     * nation that is misspelt, fallen, or simply not loaded yet.
+     */
+    public static Page mapNation(String nationName) {
+        if (nationName == null || nationName.isBlank()) return null;
+        String want = nationName.trim();
+        String display = want;
+        String capital = "";
+        int chunks = 0;
+        List<String> towns = new ArrayList<>();
+        for (TownData t : TownyMapMod.currentTowns()) {
+            String n = TownyMapMod.townNationOf(t.key());
+            if (n == null || !n.trim().equalsIgnoreCase(want)) continue;
+            display = n.trim();                     // the map's spelling of it, not the caller's
+            towns.add(t.name());
+            chunks += t.approximateChunks();
+            if (TownyMapMod.isTownCapital(t.key())) capital = t.name();
+        }
+        if (towns.isEmpty()) return null;
+        towns.sort(String.CASE_INSENSITIVE_ORDER);
+
+        List<DetailScreen.Block> b = new ArrayList<>();
+        b.add(new Cols(List.of(
+                new Col("首都", orDash(capital), capital.isBlank() ? null : new Ref(Kind.TOWN, capital)),
+                new Col("城镇", String.valueOf(towns.size())),
+                new Col("区块", String.format("%,d", chunks)))));
+        addAllianceBlocks(b, display);
+        b.add(new Rule());
+        addNames(b, "城镇", towns, Kind.TOWN);
+        return new Page(Kind.NATION, display, towns.size() + " 个城镇", b, "", "");
     }
 
     /** The Expand panel for an ARCHIVED nation — derived entirely from that date's member towns: the towns
@@ -855,7 +967,7 @@ public final class DetailPages {
         if (proj == null || proj.nextBonus() >= currentBonus) return String.valueOf(currentBonus);
         long now = System.currentTimeMillis();
         if (proj.daysUntilDropAt(now) < 0) return String.valueOf(currentBonus);
-        return currentBonus + " → " + proj.nextBonus() + " in " + countdown(proj, now);
+        return currentBonus + " → " + proj.nextBonus() + "，剩余 " + countdown(proj, now);
     }
 
     /** Coarsest sensible unit: days out, then hours, then minutes. */
