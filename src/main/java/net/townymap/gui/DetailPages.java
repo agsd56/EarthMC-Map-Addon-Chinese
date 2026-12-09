@@ -74,7 +74,34 @@ public final class DetailPages {
     }
 
     private static void addNames(List<DetailScreen.Block> blocks, String title, List<String> names, Kind kind) {
-        if (names != null && !names.isEmpty()) blocks.add(new NameList(title, refs(names, kind)));
+        if (names == null || names.isEmpty()) return;
+        if (kind != Kind.PLAYER) { blocks.add(new NameList(title, refs(names, kind))); return; }
+
+        // Not in an archive. Those pages are a roster from some past date, and marking a name
+        // green because that player happens to be online today would be answering a question
+        // nobody asked of a snapshot that cannot know it.
+        java.util.Set<String> online = TownyMapMod.isArchiveMode()
+                ? java.util.Set.of() : TownyMapMod.onlineNames();
+        // Online first, and the count travels with the list instead of the names. Sorting earns
+        // its keep twice over: a colour is enough to spot three names in twenty and no use at all
+        // for three in two hundred, and once they are at the front, drawing one green is a
+        // comparison against an index rather than a set lookup on every frame.
+        List<String> ordered = names;
+        int onlineCount = 0;
+        if (!online.isEmpty()) {
+            List<String> on = new ArrayList<>();
+            List<String> off = new ArrayList<>();
+            for (String n : names) {
+                (online.contains(n.toLowerCase(Locale.ROOT)) ? on : off).add(n);
+            }
+            onlineCount = on.size();
+            if (onlineCount > 0) {
+                ordered = new ArrayList<>(names.size());
+                ordered.addAll(on);
+                ordered.addAll(off);
+            }
+        }
+        blocks.add(new NameList(title, refs(ordered, kind), onlineCount));
     }
 
     /**
@@ -602,7 +629,7 @@ public final class DetailPages {
             List<String> w = new ArrayList<>();
             for (TownFullData.Warp warp : t.warps()) {
                 w.add(warp.name() + " — " + warp.access() + " — " + warp.x() + ", " + warp.y() + ", " + warp.z()
-                        + (warp.createdBy().isBlank() ? "" : " (by " + warp.createdBy() + ")"));
+                        + (warp.createdBy().isBlank() ? "" : " (创建者: " + warp.createdBy() + ")"));
             }
             b.add(new LineList("传送点", w));
         }
@@ -930,7 +957,7 @@ public final class DetailPages {
         if (proj == null || proj.nextBonus() >= currentBonus) return String.valueOf(currentBonus);
         long now = System.currentTimeMillis();
         if (proj.daysUntilDropAt(now) < 0) return String.valueOf(currentBonus);
-        return currentBonus + " → " + proj.nextBonus() + " in " + countdown(proj, now);
+        return currentBonus + " → " + proj.nextBonus() + "，剩余 " + countdown(proj, now);
     }
 
     /** Coarsest sensible unit: days out, then hours, then minutes. */

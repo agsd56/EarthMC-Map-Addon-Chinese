@@ -113,7 +113,6 @@ public class SquaremapApiClient {
             Pattern.compile("(?is)\\(\\s*(Member|Capital) of\\s+(.*?)\\)");
 
     private final TownyMapConfig config;
-    private final HttpClient http;
     private final ScheduledExecutorService scheduler;
     private final ExecutorService fetchExecutor;
 
@@ -193,7 +192,18 @@ public class SquaremapApiClient {
      * nobody wanted, and reading the header means that if EarthMC ever raises it to shed load we slow
      * down on our own instead of waiting for a mod update.
      */
+    /**
+     * Records how long a document may be reused, from responses that actually are that document.
+     *
+     * <p>Errors are skipped, and the reason is sharp. This value becomes a floor on how often the
+     * resource is fetched, and an error page is entitled to its own caching rules -- a Cloudflare
+     * block or a rate-limit page carrying max-age=86400 would have pinned the claims poll to once a
+     * day for the rest of the session. The failure would then outlive whatever caused it, with the
+     * addon quietly declining to retry for hours and nothing on screen to say why.
+     */
     private void noteCachePolicy(String url, HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        if (code != 200 && code != 304) return;
         String cc = resp.headers().firstValue("Cache-Control").orElse(null);
         if (cc == null) return;
         String lower = cc.toLowerCase(java.util.Locale.ROOT);
@@ -230,16 +240,21 @@ public class SquaremapApiClient {
     /** Unique instance: get() returns this when the server said 304, so it is distinct from any body. */
     private static final String NOT_MODIFIED = new String("__not_modified__");
     private volatile boolean markerFetchFailing = false;
+
+    /**
+     * Why the claims fetch last failed, in a few words, or null when it is working.
+     *
+     * <p>"Claims unavailable" on its own is a dead end for whoever has to act on it: a timeout, a
+     * blocked host and an HTTP 403 all read identically, and only one of them is anybody's fault.
+     * The reason was already being logged -- it was just thrown away before reaching the screen.
+     */
+    private volatile String markerFailure = null;
     private volatile long lastMarkerTickCheckMs = 0;
     private volatile long lastPlayerFetchMs = 0;
 
     public SquaremapApiClient(TownyMapConfig config) {
         this.config = config;
         this.fetchExecutor = Executors.newVirtualThreadPerTaskExecutor();
-        this.http   = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .executor(fetchExecutor)
-                .build();
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "TownyMap-Scheduler");
             t.setDaemon(true);
@@ -358,6 +373,7 @@ public class SquaremapApiClient {
     public long lastClaimsSuccessMs()           { return lastMarkerSuccessMs; }
     /** True if the most recent claims fetch failed; cleared by the next one that succeeds. */
     public boolean isClaimsFetchFailing()       { return markerFetchFailing; }
+    public String claimsFailure()               { return markerFailure; }
     public void setArchiveTowns(List<TownData> t) { archiveTowns = t == null ? null : List.copyOf(t); }
     public void clearArchive()                  { archiveTowns = null; lastMarkerFetchMs = 0; }
     /** Resident count parsed from the squaremap popup, or -1 if that town's popup had none. */
@@ -651,11 +667,12 @@ public class SquaremapApiClient {
      * than being mistaken for the new world's data -- and is worth keeping, not discarding.
      */
     private void fetchMarkersFor(String world) {
-        String json = get(config.markersUrl(world));
+        String json = get(config.markersUrl(world), reason -> markerFailure = reason);
         if (json == NOT_MODIFIED) {
             // Unchanged is a success: the data on screen is current, there was just nothing to send.
             lastMarkerSuccessMs = System.currentTimeMillis();
             markerFetchFailing = false;
+            markerFailure = null;
             return;
         }
         if (json == null) {
@@ -680,6 +697,7 @@ public class SquaremapApiClient {
         markersByWorld = Map.copyOf(nextMeta);
         lastMarkerSuccessMs = System.currentTimeMillis();
         markerFetchFailing = false;
+        markerFailure = null;
         if (updated != current) TownyMapMod.onTownMarkersUpdated();
     }
 
@@ -863,40 +881,138 @@ public class SquaremapApiClient {
      * marginal connection shows up as "Connection reset" or a timed-out tile part way through -- the
      * transfer simply does not finish. squaremap has always offered gzip; we just never asked.
      */
-    private String get(String url) {
+    private String get(String url) { return get(url, null); }
+
+    /**
+     * @param onFailure told why, in a few words, when this returns null. Passed in rather than kept
+     *                  in a field because this method serves claims, the player feed and the tile
+     *                  settings, and a shared field would have each overwriting the others' reason.
+     */
+    private String get(String url, java.util.function.Consumer<String> onFailure) {
+        try {
+            return unwrap(send(url), url, onFailure);
+        } catch (Exception e) {
+            // A connection that never completed may be the address family rather than the server.
+            // Probing both and retrying costs one round trip, once, and is the difference between
+            // a working map and a blank one on a machine whose IPv6 is advertised but not routed.
+            if (net.townymap.util.HttpStack.isConnectFailure(e)
+                    && net.townymap.util.HttpStack.onConnectFailure(hostOf(url))) {
+                try {
+                    return unwrap(send(url), url, onFailure);
+                } catch (Exception retried) {
+                    return reportFailure(url, retried, onFailure);
+                }
+            }
+            return reportFailure(url, e, onFailure);
+        }
+    }
+
+    /** The body, {@link #NOT_MODIFIED}, or a {@code failure} when the server answered with neither. */
+    private record Fetch(String body, String failure) {}
+
+    private Fetch send(String url) throws Exception {
         // Serves two hosts since 2026-11-03: squaremap for claims and imagery, EarthMC's API host for
         // the player feed that replaced tiles/players.json. Neither is authenticated.
-        try {
-            HttpRequest.Builder reqB = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(20))
-                    .header("User-Agent", net.townymap.util.UserAgent.get())
-                    .header("Accept-Encoding", "gzip")
-                    .GET();
-            // "Only send it if it changed since the copy I already have." markers.json regenerates every
-            // couple of minutes while we poll every 60s, so most polls come back 304 with an empty body
-            // instead of 1.4 MB. The ETag must be the one from a gzipped response -- the server issues a
-            // different tag per encoding, and mixing them silently defeats the whole thing.
-            String prior = etags.get(url);
-            if (prior != null) reqB.header("If-None-Match", prior);
-            // The player feed revalidates by date instead: no ETag, but it does honour If-Modified-Since,
-            // which the squaremap file it replaced never did. Worth asking for at a poll a second.
-            String since = lastModified.get(url);
-            if (prior == null && since != null) reqB.header("If-Modified-Since", since);
-            HttpRequest req = reqB.build();
-            HttpResponse<byte[]> resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
-            noteCachePolicy(url, resp);
-            if (resp.statusCode() == 304) return NOT_MODIFIED;
-            if (resp.statusCode() == 200) {
-                resp.headers().firstValue("ETag").ifPresent(tag -> etags.put(url, tag));
-                resp.headers().firstValue("Last-Modified").ifPresent(d -> lastModified.put(url, d));
-                return decodeBody(resp);
-            }
-            LOGGER.warn("[TownyMap] HTTP {} from {}", resp.statusCode(), url);
-        } catch (Exception e) {
-            LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+        HttpRequest.Builder reqB = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(20))
+                .header("User-Agent", net.townymap.util.UserAgent.get())
+                .header("Accept-Encoding", "gzip")
+                .GET();
+        // "Only send it if it changed since the copy I already have." markers.json regenerates every
+        // couple of minutes while we poll every 60s, so most polls come back 304 with an empty body
+        // instead of 1.4 MB. The ETag must be the one from a gzipped response -- the server issues a
+        // different tag per encoding, and mixing them silently defeats the whole thing.
+        String prior = etags.get(url);
+        if (prior != null) reqB.header("If-None-Match", prior);
+        // The player feed revalidates by date instead: no ETag, but it does honour If-Modified-Since,
+        // which the squaremap file it replaced never did. Worth asking for at a poll a second.
+        String since = lastModified.get(url);
+        if (prior == null && since != null) reqB.header("If-Modified-Since", since);
+        // Taken per request rather than held, so a family switch reaches every caller at once.
+        HttpResponse<byte[]> resp = net.townymap.util.HttpStack.client()
+                .send(reqB.build(), HttpResponse.BodyHandlers.ofByteArray());
+        noteCachePolicy(url, resp);
+        if (resp.statusCode() == 304) return new Fetch(NOT_MODIFIED, null);
+        if (resp.statusCode() == 200) {
+            resp.headers().firstValue("ETag").ifPresent(tag -> etags.put(url, tag));
+            resp.headers().firstValue("Last-Modified").ifPresent(d -> lastModified.put(url, d));
+            return new Fetch(decodeBody(resp), null);
         }
+        return new Fetch(null, statusReason(resp));
+    }
+
+    private String unwrap(Fetch f, String url, java.util.function.Consumer<String> onFailure) {
+        if (f.failure() == null) {
+            // The far end answered, so whatever path carried it is working.
+            net.townymap.util.HttpStack.noteSuccess();
+            return f.body();
+        }
+        LOGGER.warn("[TownyMap] {} from {}", f.failure(), url);
+        if (onFailure != null) onFailure.accept(f.failure());
         return null;
+    }
+
+    private String reportFailure(String url, Exception e, java.util.function.Consumer<String> onFailure) {
+        LOGGER.warn("[TownyMap] Request failed for {}: {}", url, e.getMessage());
+        if (onFailure != null) onFailure.accept(describeWithStack(e));
+        return null;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            return URI.create(url).getHost();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Names a Cloudflare block as one, because it is the one failure here that is nobody's bug.
+     *
+     * <p>The map sits behind Cloudflare, so a player whose address it has decided to challenge gets
+     * a refusal on every request to that host -- markers, tiles, all of it -- which presents as the
+     * addon being broken and survives reinstalling it, since the addon was never the problem. Left
+     * as a bare "HTTP 403" that costs somebody an afternoon. Named, it is answerable in a sentence.
+     *
+     * <p>Only the statuses Cloudflare actually refuses with, so an ordinary 404 from a mistyped
+     * world still reads as a 404.
+     */
+    private static String statusReason(HttpResponse<byte[]> resp) {
+        int code = resp.statusCode();
+        boolean cloudflare = resp.headers().firstValue("server")
+                .map(v -> v.toLowerCase(java.util.Locale.ROOT).contains("cloudflare"))
+                .orElse(false);
+        if (cloudflare && (code == 403 || code == 429 || code == 503)) {
+            return "被 Cloudflare 拦截 (HTTP " + code + ")";
+        }
+        return "HTTP " + code;
+    }
+
+    /**
+     * A failure in words a player can act on.
+     *
+     * <p>The exception's own message is either empty or a class name and a host, neither of which
+     * tells somebody whether to wait, check their firewall, or report it.
+     */
+    private static String describe(Exception e) {
+        if (e instanceof java.net.http.HttpTimeoutException
+                || e instanceof java.net.SocketTimeoutException) return "请求超时";
+        if (e instanceof java.net.UnknownHostException) return "未找到主机";
+        if (e instanceof java.net.ConnectException) return "连接被拒绝";
+        if (e instanceof javax.net.ssl.SSLException) return "TLS 错误";
+        if (e instanceof java.io.IOException && e.getMessage() != null
+                && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("reset")) {
+            return "连接被重置";
+        }
+        return e.getClass().getSimpleName();
+    }
+
+    /** The reason, plus what was learned about the network if anything was. */
+    private static String describeWithStack(Exception e) {
+        String why = describe(e);
+        String diag = net.townymap.util.HttpStack.diagnosis();
+        return diag == null ? why : why + " -- " + diag;
     }
 
     /** Inflates the body when the server honoured our gzip request; returns plain text otherwise. */
