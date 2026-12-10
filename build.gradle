@@ -1,3 +1,8 @@
+/*
+ * Modified by EarthMC-Map-Addon-Chinese (https://github.com/agsd56/EarthMC-Map-Addon-Chinese)
+ * Summary of changes: Set JavaCompile options.encoding = 'UTF-8' for Simplified Chinese (zh_CN) string literals.
+ * Licensed under the Apache License, Version 2.0 (see LICENSE).
+ */
 plugins {
     id 'fabric-loom' version '1.14-SNAPSHOT'
     id 'maven-publish'

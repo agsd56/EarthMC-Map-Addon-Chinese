@@ -3,7 +3,7 @@
   "id": "townymapaddon",
   "version": "${version}",
   "name": "EarthMC Map Addon 中文版",
-  "description": "在 Xaero 的世界地图/小地图上叠加 EarthMC Towny 的城镇边界与在线玩家（简体中文版）。",
+  "description": "在 Xaero 的世界地图/小地图上叠加 EarthMC Towny 的城镇边界与在线玩家（基于 JR1258/EarthMC-Map-Addon 汉化修改的简体中文版，遵循 Apache-2.0 协议）。",
   "authors": ["JR1258"],
   "contact": {
     "homepage": "https://modrinth.com/mod/emcmap-addon",
