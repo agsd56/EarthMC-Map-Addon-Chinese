@@ -1,3 +1,15 @@
+# EarthMC Map Addon 简体中文版
+
+> 本仓库是 [JR1258/EarthMC-Map-Addon](https://github.com/JR1258/EarthMC-Map-Addon) 的**简体中文汉化衍生版本**（[agsd56/EarthMC-Map-Addon-Chinese](https://github.com/agsd56/EarthMC-Map-Addon-Chinese)），遵循原项目的 **Apache License 2.0** 开源协议（详见 [LICENSE](LICENSE)）。
+>
+> **相对于上游原版的修改说明：**
+> - 将界面相关 Java 源码文件中的硬编码界面文本替换为简体中文（每个修改文件顶部均带有修改声明，未改动功能逻辑）；
+> - 新增 `src/main/resources/assets/townymapaddon/lang/zh_cn.json`（按键绑定中文语言文件）；
+> - 修改 `src/main/resources/fabric.mod.json`（更新模组名称与中文衍生版简介，并关闭 `update_checker`）；
+> - 修改 `build.gradle`（添加 `options.encoding = 'UTF-8'` 以支持中文字面量编译）。
+
+---
+
 EarthMC Map Addon is a client-side EarthMC map extension for Xaero’s World Map and Xaero’s Minimap. It overlays EarthMC Towny data directly onto your in-game maps, making it much easier to read towns, nations, players, borders, claims, and useful Towny status information without leaving Minecraft.
 
 ## Features

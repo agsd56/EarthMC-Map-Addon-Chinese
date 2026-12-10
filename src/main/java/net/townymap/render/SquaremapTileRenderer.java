@@ -1,3 +1,8 @@
+/*
+ * Modified by EarthMC-Map-Addon-Chinese (https://github.com/agsd56/EarthMC-Map-Addon-Chinese)
+ * Summary of changes: Translated user-facing UI string literals into Simplified Chinese (zh_CN).
+ * Licensed under the Apache License, Version 2.0 (see LICENSE).
+ */
 package net.townymap.render;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
